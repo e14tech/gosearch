@@ -1,0 +1,3 @@
+# Binary from `go build` / `go build -o gosearch` in a clone of this repo.
+/gosearch
+/gosearch.exe
