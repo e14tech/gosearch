@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [1.0.0] - 2026-12-06
+
 - ollama-door tool examples put `--` immediately before `{query}`. The model chooses that argument, and without `--` Go's flag parser would treat a query such as `-safesearch=0` as a real flag.
 - gosearch v1 queries a search engine and prints a few trimmed https results as JSON for ollama-door.
 - Engines implement `Searcher`. `-engine` selects one (default `searxng`). Filtering, dedupe, truncation, and paging stay outside the engine and run on the interface.
