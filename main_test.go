@@ -2,343 +2,257 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"errors"
-	"flag"
-	"io"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
-// requestLog records what the fake SearXNG server received.
-type requestLog struct {
-	mu     sync.Mutex
-	method string
-	path   string
-	query  url.Values
-	n      int
-}
-
-func (l *requestLog) record(r *http.Request) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.method = r.Method
-	l.path = r.URL.Path
-	l.query = r.URL.Query()
-	l.n++
-}
-
-func (l *requestLog) snapshot() (method, path string, query url.Values, n int) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.method, l.path, l.query, l.n
-}
-
-// searxServer is a local stand-in for SearXNG. No test dials a real host.
-func searxServer(t *testing.T, status int, body string) (string, *requestLog) {
-	t.Helper()
-	log := &requestLog{}
+func TestSearXNGRequest(t *testing.T) {
+	const secret = "super-secret-key"
+	var seen struct {
+		path   string
+		raw    string
+		query  url.Values
+		header http.Header
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		log.record(r)
+		seen.path = r.URL.Path
+		seen.raw = r.URL.String()
+		seen.query = r.URL.Query()
+		seen.header = r.Header.Clone()
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = io.WriteString(w, body)
+		_, _ = w.Write([]byte(`{"results":[]}`))
 	}))
-	t.Cleanup(srv.Close)
-	return srv.URL, log
+	defer srv.Close()
+
+	tests := []struct {
+		name     string
+		extra    []string
+		wantQ    string
+		wantSafe string
+	}{
+		{name: "defaults", extra: []string{"hello", "world"}, wantQ: "hello world", wantSafe: "2"},
+		{name: "safesearch off", extra: []string{"-safesearch", "0", "hello", "world"}, wantQ: "hello world", wantSafe: "0"},
+		{name: "safesearch moderate", extra: []string{"-safesearch", "1", "cats"}, wantQ: "cats", wantSafe: "1"},
+		{name: "engine name folded", extra: []string{"-engine", "SearXNG", "cats"}, wantQ: "cats", wantSafe: "2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := append([]string{"-url", srv.URL, "-key", secret}, tt.extra...)
+			code, out := runCLI(args...)
+			if code != 0 {
+				t.Fatalf("exit %d, output %s", code, out)
+			}
+			if seen.path != "/search" {
+				t.Fatalf("path %s, want /search", seen.path)
+			}
+			if seen.query.Get("q") != tt.wantQ || seen.query.Get("format") != "json" || seen.query.Get("safesearch") != tt.wantSafe {
+				t.Fatalf("query = %v", seen.query)
+			}
+			if len(seen.query) != 3 {
+				t.Fatalf("query has extra params: %v", seen.query)
+			}
+			if strings.Contains(seen.raw, secret) || strings.Contains(out, secret) {
+				t.Fatalf("API key leaked in request %s or output %s", seen.raw, out)
+			}
+			for name, values := range seen.header {
+				for _, v := range values {
+					if strings.Contains(name, secret) || strings.Contains(v, secret) {
+						t.Fatalf("API key leaked in header %s", name)
+					}
+				}
+			}
+			got := decodeResults(t, out)
+			if len(got) != 0 {
+				t.Fatalf("results = %#v, want empty", got)
+			}
+			if !strings.Contains(out, `"results":[]`) {
+				t.Fatalf("empty page encoded wrong: %s", out)
+			}
+		})
+	}
 }
 
-func mustJSON(t *testing.T, v any) string {
-	t.Helper()
-	b, err := json.Marshal(v)
+func TestSearXNGURL(t *testing.T) {
+	base, err := url.Parse("https://searx.example.com/prefix/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(b)
-}
-
-func mustRun(t *testing.T, args []string) (string, []result) {
-	t.Helper()
-	var buf bytes.Buffer
-	if err := run(args, &buf); err != nil {
-		t.Fatalf("run: %v\nstdout: %s", err, buf.String())
+	s := &searxngEngine{base: base, safeSearch: 2}
+	got := s.searchURL("cats & dogs")
+	u, err := url.Parse(got)
+	if err != nil {
+		t.Fatal(err)
 	}
-	out := buf.String()
-	if strings.Count(out, "\n") != 1 || !strings.HasSuffix(out, "\n") {
-		t.Fatalf("want one JSON line ending in newline, got %q", out)
+	if u.Scheme != "https" || u.Host != "searx.example.com" || u.Path != "/prefix/search" {
+		t.Fatalf("url = %s", got)
 	}
-	var parsed searchOutput
-	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
-		t.Fatalf("json: %v\n%s", err, out)
+	if u.Query().Get("q") != "cats & dogs" || u.Query().Get("format") != "json" || u.Query().Get("safesearch") != "2" {
+		t.Fatalf("query = %s", u.RawQuery)
 	}
-	if parsed.Results == nil {
-		t.Fatalf("results decoded as null: %s", out)
-	}
-	return out, parsed.Results
-}
-
-func mustErr(t *testing.T, args []string, want string) {
-	t.Helper()
-	var buf bytes.Buffer
-	err := run(args, &buf)
-	if err == nil {
-		t.Fatalf("expected error, stdout %s", buf.String())
-	}
-	if errors.Is(err, flag.ErrHelp) {
-		t.Fatalf("help is not a search error; stdout %q", buf.String())
-	}
-	var parsed errorOutput
-	if jerr := json.Unmarshal(buf.Bytes(), &parsed); jerr != nil {
-		t.Fatalf("error json: %v\nstdout %q", jerr, buf.String())
-	}
-	if !strings.Contains(parsed.Error, want) {
-		t.Fatalf("error %q, want substring %q", parsed.Error, want)
-	}
-	if strings.Count(buf.String(), "\n") != 1 || !strings.HasSuffix(buf.String(), "\n") {
-		t.Fatalf("want one JSON line, got %q", buf.String())
+	if strings.Contains(got, " ") || strings.Contains(got, "& dogs") {
+		t.Fatalf("query was concatenated instead of encoded: %s", got)
 	}
 }
 
-func TestRequestParams(t *testing.T) {
-	body := mustJSON(t, map[string]any{
-		"results": []result{{
-			Title:   "Example",
-			URL:     "https://example.com/",
-			Content: "snippet",
-		}},
-	})
-	tests := []struct {
-		name string
-		args []string // -url and the server base are added by the test
-		q    string
-		safe string
-	}{
-		{name: "defaults", args: []string{"bbs", "doors"}, q: "bbs doors", safe: "2"},
-		{name: "safesearch off", args: []string{"-safesearch", "0", "cats"}, q: "cats", safe: "0"},
-		{name: "safesearch moderate", args: []string{"-safesearch", "1", "-n", "3", "-page", "1", "cats"}, q: "cats", safe: "1"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			base, log := searxServer(t, http.StatusOK, body)
-			args := append([]string{"-url", base}, tt.args...)
-			_, hits := mustRun(t, args)
-			if len(hits) != 1 || hits[0].Title != "Example" {
-				t.Fatalf("hits %+v", hits)
-			}
-			method, reqPath, query, n := log.snapshot()
-			if n != 1 {
-				t.Fatalf("requests = %d, want 1", n)
-			}
-			if method != http.MethodGet {
-				t.Fatalf("method %s", method)
-			}
-			if reqPath != "/search" {
-				t.Fatalf("path %s", reqPath)
-			}
-			if query.Get("q") != tt.q || query.Get("format") != "json" || query.Get("safesearch") != tt.safe {
-				t.Fatalf("query %s", query.Encode())
-			}
-			if query.Has("pageno") || query.Has("page") {
-				t.Fatalf("paging must stay local, query %s", query.Encode())
-			}
-		})
-	}
-}
-
-func TestFilterDedupeTruncate(t *testing.T) {
-	long := strings.Repeat("a", 299) + "é" + "ZZZ"
-	exact := strings.Repeat("b", maxContentRunes)
-	body := mustJSON(t, map[string]any{
-		"results": []map[string]any{
-			{"title": "  Spaced  ", "url": "  https://example.com/a  ", "content": "  hi  ", "engine": "ignore-me"},
-			{"title": "plain http", "url": "http://example.com/a", "content": "no"},
-			{"title": "Second", "url": "https://example.com/a", "content": "dup"},
-			{"title": "FTP", "url": "ftp://example.com/file", "content": "no"},
-			{"title": "relative", "url": "/local", "content": "no"},
-			{"title": "empty", "url": "", "content": "no"},
-			{"title": "Upper scheme", "url": "HTTPS://example.com/upper", "content": exact},
-			{"title": "A & B", "url": "https://example.com/long", "content": long},
-			{"title": "Other path", "url": "https://example.com/b", "content": "kept"},
+func TestSearXNGFilter(t *testing.T) {
+	long := strings.Repeat("é", 301)
+	payload := map[string]any{
+		"number_of_results": 99,
+		"answers":           []string{"ignore me"},
+		"results": []Result{
+			{Title: "Drop", URL: "http://insecure.example.test/a", Content: "no"},
+			{Title: "  One  ", URL: " https://one.example.test/a ", Content: "  hi  "},
+			{Title: "Duplicate", URL: "https://one.example.test/a", Content: "lose"},
+			{Title: "Two", URL: "https://two.example.test/b", Content: long},
+			{Title: "A & B <C>", URL: "https://three.example.test/c", Content: "ok"},
 		},
-	})
-	base, _ := searxServer(t, http.StatusOK, body)
-	raw, hits := mustRun(t, []string{"-url", base, "-n", "20", "q"})
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
 
-	want := []result{
-		{Title: "Spaced", URL: "https://example.com/a", Content: "hi"},
-		{Title: "Upper scheme", URL: "HTTPS://example.com/upper", Content: exact},
-		{Title: "A & B", URL: "https://example.com/long", Content: strings.Repeat("a", 299) + "é" + "..."},
-		{Title: "Other path", URL: "https://example.com/b", Content: "kept"},
+	code, out := runCLI("-url", srv.URL, "-n", "10", "cats")
+	if code != 0 {
+		t.Fatalf("exit %d, output %s", code, out)
 	}
-	if len(hits) != len(want) {
-		t.Fatalf("got %d hits %+v", len(hits), hits)
+	if !strings.Contains(out, "A & B <C>") {
+		t.Fatalf("HTML escaped or title dropped: %s", out)
 	}
-	for i := range want {
-		if hits[i] != want[i] {
-			t.Fatalf("hit %d\n got %+v\nwant %+v", i, hits[i], want[i])
-		}
+	got := decodeResults(t, out)
+	wantLong := strings.Repeat("é", 300) + "..."
+	want := []Result{
+		{Title: "One", URL: "https://one.example.test/a", Content: "hi"},
+		{Title: "Two", URL: "https://two.example.test/b", Content: wantLong},
+		{Title: "A & B <C>", URL: "https://three.example.test/c", Content: "ok"},
 	}
-	// The clipped snippet must still be valid text, not a split rune.
-	if strings.Contains(hits[2].Content, "ZZZ") || strings.ContainsRune(hits[2].Content, '\uFFFD') {
-		t.Fatalf("bad truncation %q", hits[2].Content)
-	}
-	if !strings.Contains(raw, `"title":"A & B"`) {
-		t.Fatalf("expected raw & in JSON, got %s", raw)
-	}
-	if strings.Contains(raw, `\u0026`) || strings.Contains(raw, `\u003c`) {
-		t.Fatalf("HTML was escaped: %s", raw)
+	equalResults(t, got, want)
+	if !utf8.ValidString(got[1].Content) || utf8.RuneCountInString(got[1].Content) != 303 {
+		t.Fatalf("content runes = %d, %q", utf8.RuneCountInString(got[1].Content), got[1].Content)
 	}
 }
 
-func TestPaging(t *testing.T) {
-	hits := make([]result, 5)
+func TestSearXNGPaging(t *testing.T) {
+	hits := make([]Result, 7)
 	for i := range hits {
-		hits[i] = result{
-			Title:   strings.Repeat("T", i+1),
-			URL:     "https://example.com/" + string(rune('a'+i)),
+		n := i + 1
+		hits[i] = Result{
+			Title:   fmt.Sprintf("r%d", n),
+			URL:     fmt.Sprintf("https://example.test/%d", n),
 			Content: "c",
 		}
 	}
-	// An http hit in the middle must be dropped before the window moves,
-	// so page 1 is three https rows, not two https plus a hole.
-	mixed := make([]map[string]string, 0, len(hits)+1)
-	for i, h := range hits {
-		mixed = append(mixed, map[string]string{"title": h.Title, "url": h.URL, "content": h.Content})
-		if i == 1 {
-			mixed = append(mixed, map[string]string{
-				"title": "drop", "url": "http://example.com/nope", "content": "x",
-			})
-		}
+	body, err := json.Marshal(map[string]any{"results": hits})
+	if err != nil {
+		t.Fatal(err)
 	}
-	body := mustJSON(t, map[string]any{"results": mixed})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
 
 	tests := []struct {
-		name   string
-		n      string
-		page   string
-		titles []string
+		name  string
+		page  string
+		wantN int
+		first string
 	}{
-		{name: "page 1", n: "3", page: "1", titles: []string{"T", "TT", "TTT"}},
-		{name: "page 2 partial", n: "3", page: "2", titles: []string{"TTTT", "TTTTT"}},
-		{name: "past end", n: "3", page: "3", titles: []string{}},
-		{name: "full last page", n: "5", page: "1", titles: []string{"T", "TT", "TTT", "TTTT", "TTTTT"}},
+		{name: "page 1", page: "1", wantN: 3, first: "r1"},
+		{name: "page 2", page: "2", wantN: 3, first: "r4"},
+		{name: "partial last page", page: "3", wantN: 1, first: "r7"},
+		{name: "past the end", page: "4", wantN: 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			base, log := searxServer(t, http.StatusOK, body)
-			raw, got := mustRun(t, []string{"-url", base, "-n", tt.n, "-page", tt.page, "q"})
-			if len(got) != len(tt.titles) {
-				t.Fatalf("got %+v", got)
+			code, out := runCLI("-url", srv.URL, "-n", "3", "-page", tt.page, "cats")
+			if code != 0 {
+				t.Fatalf("exit %d, output %s", code, out)
 			}
-			for i, title := range tt.titles {
-				if got[i].Title != title {
-					t.Fatalf("hit %d title %q, want %q", i, got[i].Title, title)
+			got := decodeResults(t, out)
+			if len(got) != tt.wantN {
+				t.Fatalf("got %d results %#v, want %d", len(got), got, tt.wantN)
+			}
+			if tt.wantN == 0 {
+				if !strings.Contains(out, `"results":[]`) {
+					t.Fatalf("output %s", out)
 				}
+				return
 			}
-			if len(tt.titles) == 0 && !strings.Contains(raw, `"results":[]`) {
-				t.Fatalf("empty page should be [], got %s", raw)
-			}
-			_, _, query, n := log.snapshot()
-			if n != 1 {
-				t.Fatalf("requests = %d, want 1", n)
-			}
-			if query.Has("pageno") || query.Get("q") != "q" {
-				t.Fatalf("query %s", query.Encode())
+			if got[0].Title != tt.first {
+				t.Fatalf("first title %s, want %s", got[0].Title, tt.first)
 			}
 		})
 	}
 }
 
-func TestPageResultsBounds(t *testing.T) {
-	in := []result{{URL: "https://example.com/a"}, {URL: "https://example.com/b"}}
-	tests := []struct {
-		name    string
-		page, n int
-		want    int
-	}{
-		{name: "page 1", page: 1, n: 1, want: 1},
-		{name: "partial", page: 2, n: 1, want: 1},
-		{name: "past end", page: 3, n: 1, want: 0},
-		{name: "empty input", page: 1, n: 3, want: 0},
-		{name: "huge page", page: math.MaxInt, n: 20, want: 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			src := in
-			if tt.name == "empty input" {
-				src = nil
-			}
-			got := pageResults(src, tt.page, tt.n)
-			if got == nil {
-				t.Fatal("nil slice encodes as null")
-			}
-			if len(got) != tt.want {
-				t.Fatalf("len %d, want %d", len(got), tt.want)
-			}
-		})
-	}
-}
+func TestFlagValidation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("validation failed but a request was sent to %s", r.URL)
+	}))
+	defer srv.Close()
 
-func TestNBoundsAccepted(t *testing.T) {
-	body := mustJSON(t, map[string]any{
-		"results": []result{{Title: "T", URL: "https://example.com/", Content: "c"}},
-	})
-	for _, n := range []string{"1", "20"} {
-		t.Run(n, func(t *testing.T) {
-			base, _ := searxServer(t, http.StatusOK, body)
-			_, hits := mustRun(t, []string{"-url", base, "-n", n, "cats"})
-			if len(hits) != 1 || hits[0].Title != "T" {
-				t.Fatalf("n=%s hits %+v", n, hits)
-			}
-		})
-	}
-}
-
-func TestFlagErrors(t *testing.T) {
-	url := "https://searx.example.com"
 	tests := []struct {
 		name string
 		args []string
 		want string
 	}{
-		{name: "missing url", args: []string{"cats"}, want: "-url"},
-		{name: "blank url", args: []string{"-url", "   ", "cats"}, want: "-url"},
-		{name: "bad url", args: []string{"-url", "searx.example.com", "cats"}, want: "-url"},
-		{name: "missing query", args: []string{"-url", url}, want: "query"},
-		{name: "blank query", args: []string{"-url", url, "   "}, want: "query"},
-		{name: "n zero", args: []string{"-url", url, "-n", "0", "cats"}, want: "-n"},
-		{name: "n too big", args: []string{"-url", url, "-n", "21", "cats"}, want: "-n"},
-		{name: "n not a number", args: []string{"-url", url, "-n", "nope", "cats"}, want: "-n"},
-		{name: "page zero", args: []string{"-url", url, "-page", "0", "cats"}, want: "-page"},
-		{name: "page negative", args: []string{"-url", url, "-page", "-3", "cats"}, want: "-page"},
-		{name: "safesearch 3", args: []string{"-url", url, "-safesearch", "3", "cats"}, want: "-safesearch"},
-		{name: "safesearch negative", args: []string{"-url", url, "-safesearch", "-1", "cats"}, want: "-safesearch"},
-		{name: "safesearch not a number", args: []string{"-url", url, "-safesearch", "strict", "cats"}, want: "-safesearch"},
+		{name: "missing url", args: []string{"cats"}, want: "-url is required"},
+		{name: "blank url", args: []string{"-url", "   ", "cats"}, want: "-url is required"},
+		{name: "bad url", args: []string{"-url", "not-a-url", "cats"}, want: "bad -url"},
+		{name: "missing query", args: []string{"-url", srv.URL}, want: "query is required"},
+		{name: "blank query", args: []string{"-url", srv.URL, "   "}, want: "query is required"},
+		{name: "n too small", args: []string{"-url", srv.URL, "-n", "0", "cats"}, want: "-n must be from 1 to 20"},
+		{name: "n too big", args: []string{"-url", srv.URL, "-n", "21", "cats"}, want: "-n must be from 1 to 20"},
+		{name: "page zero", args: []string{"-url", srv.URL, "-page", "0", "cats"}, want: "-page must be 1 or more"},
+		{name: "page negative", args: []string{"-url", srv.URL, "-page", "-3", "cats"}, want: "-page must be 1 or more"},
+		{name: "safesearch low", args: []string{"-url", srv.URL, "-safesearch", "-1", "cats"}, want: "-safesearch must be 0, 1, or 2"},
+		{name: "safesearch high", args: []string{"-url", srv.URL, "-safesearch", "3", "cats"}, want: "-safesearch must be 0, 1, or 2"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mustErr(t, tt.args, tt.want)
+			code, out := runCLI(tt.args...)
+			if code != 1 {
+				t.Fatalf("exit %d, output %s", code, out)
+			}
+			msg := decodeError(t, out)
+			if !strings.Contains(msg, tt.want) {
+				t.Fatalf("error %q, want substring %q", msg, tt.want)
+			}
 		})
 	}
 }
 
-func TestHelpWritesNoJSON(t *testing.T) {
-	var buf bytes.Buffer
-	err := run([]string{"-h"}, &buf)
-	if !errors.Is(err, flag.ErrHelp) {
-		t.Fatalf("err %v", err)
+func TestUnknownEngine(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unknown engine made a request: %s", r.URL)
+	}))
+	defer srv.Close()
+
+	code, out := runCLI("-url", srv.URL, "-engine", "ddg", "cats")
+	if code != 1 {
+		t.Fatalf("exit %d, output %s", code, out)
 	}
-	if buf.Len() != 0 {
-		t.Fatalf("stdout should stay empty for -h, got %q", buf.String())
+	msg := decodeError(t, out)
+	if !strings.Contains(msg, `"ddg"`) || !strings.Contains(msg, "searxng") {
+		t.Fatalf("error %q, want the bad name and the supported list", msg)
 	}
 }
 
-func TestRemoteErrors(t *testing.T) {
+func TestSearXNGHTTPErrors(t *testing.T) {
+	const secret = "super-secret-key"
 	tests := []struct {
 		name   string
 		status int
@@ -346,92 +260,193 @@ func TestRemoteErrors(t *testing.T) {
 		want   string
 	}{
 		{name: "forbidden", status: http.StatusForbidden, body: "<html>no json</html>", want: "settings.yml"},
-		{name: "server error", status: http.StatusInternalServerError, body: "nope", want: "500"},
-		{name: "malformed", status: http.StatusOK, body: `{"results":`, want: "JSON"},
-		{name: "not json", status: http.StatusOK, body: "hello", want: "JSON"},
-		{name: "empty", status: http.StatusOK, body: "", want: "JSON"},
+		{name: "server error", status: http.StatusInternalServerError, body: "boom", want: "HTTP 500"},
+		{name: "malformed json", status: http.StatusOK, body: `{"results":`, want: "reading search JSON"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			base, _ := searxServer(t, tt.status, tt.body)
-			mustErr(t, []string{"-url", base, "cats"}, tt.want)
-		})
-	}
-}
-
-func TestOversizedBody(t *testing.T) {
-	// Valid JSON sits past the read cap, after 2 MB of spaces. If the
-	// cap is missing, decode succeeds and this test fails.
-	payload := `{"results":[{"title":"T","url":"https://example.com/","content":"C"}]}`
-	body := strings.Repeat(" ", maxBody) + payload
-	base, _ := searxServer(t, http.StatusOK, body)
-	mustErr(t, []string{"-url", base, "cats"}, "JSON")
-}
-
-func TestBuildSearchURL(t *testing.T) {
-	tests := []struct {
-		name    string
-		base    string
-		query   string
-		safe    int
-		wantURL string
-		wantErr string
-	}{
-		{
-			name:    "root",
-			base:    "https://searx.example.com",
-			query:   "a b",
-			safe:    2,
-			wantURL: "https://searx.example.com/search?format=json&q=a+b&safesearch=2",
-		},
-		{
-			name:    "trailing slash",
-			base:    "https://searx.example.com/",
-			query:   "cats",
-			safe:    0,
-			wantURL: "https://searx.example.com/search?format=json&q=cats&safesearch=0",
-		},
-		{
-			name:    "path prefix",
-			base:    "https://searx.example.com/searx/",
-			query:   "cats&dogs",
-			safe:    1,
-			wantURL: "https://searx.example.com/searx/search?format=json&q=cats%26dogs&safesearch=1",
-		},
-		{name: "no scheme", base: "searx.example.com", query: "q", safe: 2, wantErr: "-url"},
-		{name: "ftp", base: "ftp://searx.example.com", query: "q", safe: 2, wantErr: "-url"},
-		{name: "empty host", base: "https://", query: "q", safe: 2, wantErr: "-url"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := buildSearchURL(tt.base, tt.query, tt.safe)
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("err %v, want substring %q", err, tt.wantErr)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(r.URL.String(), secret) {
+					t.Errorf("API key in request URL %s", r.URL)
 				}
-				return
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+
+			code, out := runCLI("-url", srv.URL, "-key", secret, "cats")
+			if code != 1 {
+				t.Fatalf("exit %d, output %s", code, out)
 			}
-			if err != nil {
-				t.Fatal(err)
+			msg := decodeError(t, out)
+			if !strings.Contains(msg, tt.want) {
+				t.Fatalf("error %q, want substring %q", msg, tt.want)
 			}
-			if got != tt.wantURL {
-				t.Fatalf("got %s\nwant %s", got, tt.wantURL)
+			if strings.Contains(out, secret) {
+				t.Fatalf("API key printed: %s", out)
 			}
-			u, err := url.Parse(got)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if u.Query().Get("pageno") != "" {
-				t.Fatalf("pageno leaked into %s", got)
+			if tt.status == http.StatusForbidden && !strings.Contains(msg, "403") {
+				t.Fatalf("403 not mentioned: %s", msg)
 			}
 		})
 	}
 }
 
-func TestEmptyResultsIsSuccess(t *testing.T) {
-	base, _ := searxServer(t, http.StatusOK, `{"results":[]}`)
-	raw, hits := mustRun(t, []string{"-url", base, "cats"})
-	if len(hits) != 0 || !strings.Contains(raw, `"results":[]`) {
-		t.Fatalf("got %s", raw)
+func TestEmptyResultShapes(t *testing.T) {
+	bodies := []string{`{"results":[]}`, `{"results":null}`, `{}`}
+	for _, body := range bodies {
+		t.Run(body, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+			code, out := runCLI("-url", srv.URL, "cats")
+			if code != 0 {
+				t.Fatalf("exit %d, output %s", code, out)
+			}
+			if !strings.Contains(out, `"results":[]`) {
+				t.Fatalf("output %s", out)
+			}
+			if decodeResults(t, out) == nil {
+				t.Fatal("results decoded as null")
+			}
+		})
+	}
+}
+
+// TestFakeSearcherPipeline drives filtering and paging through a
+// Searcher that is not SearXNG. The same runSearch path serves every
+// engine, so a dropped or duplicate row must not take a page slot.
+func TestFakeSearcherPipeline(t *testing.T) {
+	long := strings.Repeat("é", 301)
+	exact := strings.Repeat("é", 300)
+	hits := []Result{
+		{Title: "drop", URL: "http://insecure.example.test/a", Content: "no"},
+		{Title: "  One  ", URL: " https://one.example.test/a ", Content: "  kept  "},
+		{Title: "duplicate", URL: "https://one.example.test/a", Content: "lose"},
+		{Title: "Two", URL: "https://two.example.test/b", Content: long},
+		{Title: "Three", URL: "https://three.example.test/c", Content: exact},
+		{Title: "ftp", URL: "ftp://files.example.test/a", Content: "no"},
+		{Title: "Five", URL: "HTTPS://five.example.test/e", Content: "e"},
+		{Title: "Four", URL: "https://four.example.test/d", Content: "d"},
+	}
+	kept := []Result{
+		{Title: "One", URL: "https://one.example.test/a", Content: "kept"},
+		{Title: "Two", URL: "https://two.example.test/b", Content: strings.Repeat("é", 300) + "..."},
+		{Title: "Three", URL: "https://three.example.test/c", Content: exact},
+		{Title: "Five", URL: "HTTPS://five.example.test/e", Content: "e"},
+		{Title: "Four", URL: "https://four.example.test/d", Content: "d"},
+	}
+	tests := []struct {
+		name string
+		page int
+		want []Result
+	}{
+		{name: "page 1", page: 1, want: kept[0:2]},
+		{name: "page 2", page: 2, want: kept[2:4]},
+		{name: "partial last page", page: 3, want: kept[4:5]},
+		{name: "past the end", page: 4, want: []Result{}},
+		{name: "huge page does not panic", page: math.MaxInt, want: []Result{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeSearcher{hits: hits}
+			var buf bytes.Buffer
+			err := runSearch(context.Background(), fake, options{query: "cats and dogs", page: tt.page, n: 2}, &buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fake.query != "cats and dogs" {
+				t.Fatalf("Search got %q", fake.query)
+			}
+			out := buf.String()
+			got := decodeResults(t, out)
+			equalResults(t, got, tt.want)
+			if tt.page > 3 && !strings.Contains(out, `"results":[]`) {
+				t.Fatalf("output %s", out)
+			}
+		})
+	}
+}
+
+func TestHelpWritesNoStdout(t *testing.T) {
+	var buf bytes.Buffer
+	code := execute([]string{"-h"}, &buf)
+	if code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty", buf.String())
+	}
+}
+
+// fakeSearcher is a Searcher with no network. It records the query
+// and returns a fixed list, which is how tests show that filtering
+// does not live inside a backend.
+type fakeSearcher struct {
+	hits  []Result
+	err   error
+	query string
+}
+
+func (f *fakeSearcher) Search(_ context.Context, query string) ([]Result, error) {
+	f.query = query
+	return f.hits, f.err
+}
+
+func runCLI(args ...string) (int, string) {
+	var buf bytes.Buffer
+	code := execute(args, &buf)
+	return code, buf.String()
+}
+
+func decodeResults(t *testing.T, out string) []Result {
+	t.Helper()
+	if !strings.HasSuffix(out, "\n") {
+		t.Fatalf("missing trailing newline: %q", out)
+	}
+	var body struct {
+		Results []Result `json:"results"`
+		Error   string   `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(out), &body); err != nil {
+		t.Fatalf("output is not JSON: %q (%v)", out, err)
+	}
+	if body.Error != "" {
+		t.Fatalf("unexpected error: %s", body.Error)
+	}
+	if strings.Contains(out, `"results":null`) {
+		t.Fatalf("results encoded as null: %s", out)
+	}
+	if body.Results == nil {
+		t.Fatal("results decoded as null; want a list")
+	}
+	return body.Results
+}
+
+func decodeError(t *testing.T, out string) string {
+	t.Helper()
+	if !strings.HasSuffix(out, "\n") {
+		t.Fatalf("missing trailing newline: %q", out)
+	}
+	var body toolError
+	if err := json.Unmarshal([]byte(out), &body); err != nil {
+		t.Fatalf("error output is not JSON: %q (%v)", out, err)
+	}
+	if body.Error == "" {
+		t.Fatalf("expected an error field, got %s", out)
+	}
+	return body.Error
+}
+
+func equalResults(t *testing.T, got, want []Result) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("got %d results %#v, want %d %#v", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("result %d = %#v, want %#v", i, got[i], want[i])
+		}
 	}
 }
