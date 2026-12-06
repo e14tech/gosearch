@@ -118,7 +118,7 @@ Same fields as [ollama-door's tool config](https://github.com/e14tech/ollama-doo
 
 Stdout must be one JSON value. The door caps it at 64 KB. This tool prints one small object, so it stays under that cap. Stderr is not sent to the model.
 
-`page` is a required number. The door turns a whole number into digits (`1`, `2`, …) and substitutes `{page}`. It has to be required: an omitted optional param drops that argv element, and `-page` would then consume the query. Tell the model to start at page 1 and ask for the next page when the hits are not useful.
+`page` is a required number. The door turns a whole number into digits (`1`, `2`, …) and substitutes `{page}`. It has to be required: an omitted optional param drops that whole argv element, and `-page` would then take `--` as its value and fail. Tell the model to start at page 1 and ask for the next page when the hits are not useful.
 
 ```json
 {
@@ -131,13 +131,21 @@ Stdout must be one JSON value. The door caps it at 64 KB. This tool prints one s
       "description": "Page number starting at 1. Use the next page when these results are not useful."
     }
   },
-  "command": ["/sbbs/xtrn/ollama-door/tools/gosearch", "-url", "https://searx.example.com", "-page", "{page}", "{query}"],
+  "command": ["/sbbs/xtrn/ollama-door/tools/gosearch", "-url", "https://searx.example.com", "-page", "{page}", "--", "{query}"],
   "timeout": "15s",
   "status": "Searching the web..."
 }
 ```
 
-Put the real path to the binary in `command`. `15s` sits outside gosearch's 10 second HTTP timeout. `-n` and `-safesearch` can be added as extra argv elements when the defaults are wrong. `-key` is omitted here because SearXNG does not use it.
+Put the real path to the binary in `command`. `15s` sits outside gosearch's 10 second HTTP timeout. `-n` and `-safesearch` can be added as extra argv elements when the defaults are wrong. `-key` is omitted here because SearXNG does not use it. Keep `--` immediately before `{query}`.
+
+## Security
+
+ollama-door runs `command` with `exec`, not a shell, and substitutes `{query}` as one argv element. The model chooses that text. Go's `flag` package treats an argument such as `-safesearch=0` or `-url=http://other` as a real flag when it appears before `--`. Caller-controlled text must never be parsed as flags: a query could turn safe search off or send the request to a different host.
+
+`--` ends flag parsing. Everything after it, including `{query}`, is the search text.
+
+`{page}` stays in front of `--`, as the value of `-page`. That flag accepts only an integer, and a non-integer value is rejected, so `page` cannot smuggle another flag.
 
 ## Checklist
 
