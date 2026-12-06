@@ -80,6 +80,31 @@ func TestSearXNGRequest(t *testing.T) {
 	}
 }
 
+// TestDoubleDashKeepsFlagLikeQuery checks the argv shape the door
+// config uses. "--" ends flag parsing, so a model-chosen query of
+// "-safesearch=0" is search text and the default safe-search level stays.
+func TestDoubleDashKeepsFlagLikeQuery(t *testing.T) {
+	var gotQ, gotSafe string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQ = r.URL.Query().Get("q")
+		gotSafe = r.URL.Query().Get("safesearch")
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer srv.Close()
+
+	code, out := runCLI("-url", srv.URL, "--", "-safesearch=0")
+	if code != 0 {
+		t.Fatalf("exit %d, output %s", code, out)
+	}
+	if gotQ != "-safesearch=0" {
+		t.Fatalf("query = %q, want the flag-like text", gotQ)
+	}
+	if gotSafe != "2" {
+		t.Fatalf("safesearch = %q, want default 2", gotSafe)
+	}
+	decodeResults(t, out)
+}
+
 func TestSearXNGURL(t *testing.T) {
 	base, err := url.Parse("https://searx.example.com/prefix/")
 	if err != nil {
